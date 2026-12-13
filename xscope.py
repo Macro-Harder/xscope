@@ -3,7 +3,8 @@
 
 Reads public X content through free public channels with ordered
 fallback: the FxEmbed API, public Nitter instances, DuckDuckGo HTML
-search, and trends24.in. No login, no cookies, no API keys, and no
+search, keyless search endpoints (Tavily, You.com, Exa), and
+trends24.in. No login, no cookies, no API keys required, and no
 writes of any kind - to X or to disk. Python 3 standard library only.
 
 Every command prints which channel actually served the result:
@@ -33,6 +34,11 @@ Configuration is environment-only (all optional):
     XSCOPE_DELAY         pause between sequential requests (default 0.4)
     XSCOPE_NITTER_HOSTS  comma-separated Nitter hosts, replaces the
                          built-in list
+    XSCOPE_TAVILY        set to 0 to disable the Tavily search leg
+    XSCOPE_TAVILY_API_KEY  optional Tavily key (default: keyless mode)
+    XSCOPE_YOU           set to 0 to disable the You.com search leg
+    XSCOPE_EXA           set to 0 to disable the Exa search leg
+    XSCOPE_EXA_API_KEY   optional Exa key (default: anonymous)
 """
 
 import argparse
@@ -46,12 +52,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 )
+# The keyless search endpoints are APIs, not web pages: they answer a
+# plain client identifier and some bot-wall browser user-agents, so
+# those legs identify as what they are.
+CLIENT_USER_AGENT = "xscope/" + VERSION
 
 MAX_BODY_BYTES = 5_000_000          # hard cap on any single response
 FX_API = "https://api.fxtwitter.com"
@@ -95,6 +105,12 @@ def _env_float(name, default):
         return default
 
 
+def _env_flag(name):
+    """Leg toggles: on unless explicitly set to 0/false/no/off."""
+    return os.environ.get(name, "").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
 class Config:
     def __init__(self):
         self.timeout = _env_float("XSCOPE_TIMEOUT", 15.0) or 15.0
@@ -104,6 +120,13 @@ class Config:
         hosts = [h.strip().lower() for h in raw.split(",") if h.strip()]
         hosts = [h for h in hosts if HOST_RE.match(h)]
         self.nitter_hosts = hosts or list(DEFAULT_NITTER_HOSTS)
+        # Keyless search legs: on by default, each can be switched off.
+        # Optional keys only raise rate limits; nothing requires one.
+        self.tavily = _env_flag("XSCOPE_TAVILY")
+        self.tavily_api_key = os.environ.get("XSCOPE_TAVILY_API_KEY") or None
+        self.you = _env_flag("XSCOPE_YOU")
+        self.exa = _env_flag("XSCOPE_EXA")
+        self.exa_api_key = os.environ.get("XSCOPE_EXA_API_KEY") or None
 
 
 # ----------------------------------------------------------------------
@@ -205,18 +228,19 @@ class Fetcher:
     def elapsed(self):
         return time.monotonic() - self.started
 
-    def _budget(self):
+    def _budget(self, cap=None):
         remaining = self.config.deadline - self.elapsed()
         if remaining <= 0:
             raise ChannelError("command deadline exceeded")
-        return min(self.config.timeout, remaining)
+        budget = min(self.config.timeout, remaining)
+        return min(budget, cap) if cap else budget
 
     def _pace(self):
         wait = self.config.delay - (time.monotonic() - self._last_request_at)
         if wait > 0:
             time.sleep(wait)
 
-    def get(self, url, retries=1):
+    def get(self, url, retries=1, timeout_cap=None):
         """GET url, return (status, body_bytes). Raises ChannelError."""
         if not url.startswith("https://"):
             raise ChannelError("refusing non-https URL: %s" % url[:80])
@@ -231,7 +255,8 @@ class Fetcher:
                 "Accept": "*/*",
             })
             try:
-                with _OPENER.open(request, timeout=self._budget()) as resp:
+                with _OPENER.open(request,
+                                  timeout=self._budget(timeout_cap)) as resp:
                     body = resp.read(MAX_BODY_BYTES + 1)
                     if len(body) > MAX_BODY_BYTES:
                         raise ChannelError("response exceeded 5MB cap")
@@ -258,9 +283,52 @@ class Fetcher:
             raise ChannelError("channel returned unexpected JSON shape")
         return data
 
-    def get_text(self, url, retries=0):
-        _, body = self.get(url, retries=retries)
+    def get_text(self, url, retries=0, timeout_cap=None):
+        _, body = self.get(url, retries=retries, timeout_cap=timeout_cap)
         return body.decode("utf-8", "replace")
+
+    def post(self, url, body, headers=None, retries=1):
+        """POST a JSON body, return (status, body_bytes).
+
+        Unlike get(), HTTP statuses below 500 are returned rather
+        than raised: the keyless search endpoints explain rate limits
+        and refusals in the response body, and the calling leg needs
+        that text to report an honest skip note. Server errors and
+        transport failures retry, bounded with backoff.
+        """
+        if not url.startswith("https://"):
+            raise ChannelError("refusing non-https URL: %s" % url[:80])
+        payload = json.dumps(body).encode("utf-8")
+        last_error = None
+        for attempt in range(retries + 1):
+            if attempt:
+                time.sleep(min(2.0, 0.5 * (2 ** attempt)))  # backoff
+            self._pace()
+            self._last_request_at = time.monotonic()
+            request = urllib.request.Request(url, data=payload,
+                                             method="POST")
+            request.add_header("User-Agent", CLIENT_USER_AGENT)
+            request.add_header("Content-Type", "application/json")
+            request.add_header("Accept",
+                               "application/json, text/event-stream")
+            for name, value in (headers or {}).items():
+                request.add_header(name, value)
+            try:
+                with _OPENER.open(request, timeout=self._budget()) as resp:
+                    data = resp.read(MAX_BODY_BYTES + 1)
+                    if len(data) > MAX_BODY_BYTES:
+                        raise ChannelError("response exceeded 5MB cap")
+                    return resp.status, data
+            except ChannelError:
+                raise
+            except urllib.error.HTTPError as exc:
+                if exc.code < 500:
+                    return exc.code, exc.read(MAX_BODY_BYTES + 1)
+                last_error = ChannelError("HTTP %d" % exc.code)
+            except Exception as exc:  # DNS, TLS, timeout, reset, ...
+                last_error = ChannelError(
+                    "%s: %s" % (type(exc).__name__, str(exc)[:120]))
+        raise last_error or ChannelError("request failed")
 
 
 # ----------------------------------------------------------------------
@@ -521,7 +589,9 @@ def nitter_search(fetcher, config, query, count):
         url = "https://%s/search?f=tweets&q=%s" % (
             host, urllib.parse.quote(query))
         try:
-            page = fetcher.get_text(url)
+            # Dead instances hang; cap each probe so the pool
+            # cannot eat the whole command deadline.
+            page = fetcher.get_text(url, timeout_cap=8.0)
         except ChannelError as exc:
             notes.append("%s: %s" % (host, exc))
             continue
@@ -604,6 +674,260 @@ def hydrate(fetcher, refs):
                 "url": ref["url"],
             })
     return posts
+
+
+# ----------------------------------------------------------------------
+# Keyless search legs: Tavily, You.com, Exa.
+#
+# These are free endpoints the providers expose without registration.
+# They give search-index recall the other legs cannot, but they are
+# not a promise: they rate-limit by IP and can be withdrawn at any
+# time. Every leg therefore fails soft - one note, then the merge
+# carries on without it. Optional API keys only raise rate limits.
+# ----------------------------------------------------------------------
+
+_POST_URL_RE = re.compile(
+    r"(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/(?:status|article)/(\d{1,25})",
+    re.I)
+# Any host serving /<handle>/status/<id> paths (Nitter-style mirrors
+# show up in semantic indexes that never crawled x.com itself).
+_MIRROR_STATUS_RE = re.compile(
+    r"/([A-Za-z0-9_]{1,15})/status/(\d{1,25})(?:[/?#]|$)")
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")
+
+
+def _ref(handle, post_id, text=""):
+    handle = safe_handle(handle)
+    post_id = safe_id(post_id)
+    if not handle or not post_id:
+        return None
+    return {"handle": handle, "id": post_id,
+            "text": (text or "").strip()[:500],
+            "url": "https://x.com/%s/status/%s" % (handle, post_id)}
+
+
+def _refs_from_items(items, url_key, text_keys):
+    """Shared shape: list of dicts carrying a URL plus snippet text."""
+    refs = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        match = _POST_URL_RE.search(str(item.get(url_key) or ""))
+        if not match or match.group(2) in seen:
+            continue
+        text = ""
+        for key in text_keys:
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                text = value
+                break
+            if isinstance(value, list) and value and \
+                    isinstance(value[0], str) and value[0].strip():
+                text = value[0]
+                break
+        ref = _ref(match.group(1), match.group(2), text)
+        if ref:
+            seen.add(ref["id"])
+            refs.append(ref)
+    return refs
+
+
+def parse_tavily_results(data):
+    if not isinstance(data, dict):
+        return []
+    results = data.get("results")
+    if not isinstance(results, list):
+        return []
+    return _refs_from_items(results, "url", ("content", "title"))
+
+
+def tavily_search(fetcher, config, query, count):
+    body = {"query": query, "include_domains": ["x.com"],
+            "max_results": count}
+    headers = {}
+    if config.tavily_api_key:
+        body["api_key"] = config.tavily_api_key
+    else:
+        headers["X-Tavily-Access-Mode"] = "keyless"
+    try:
+        status, raw = fetcher.post("https://api.tavily.com/search",
+                                   body, headers=headers)
+    except ChannelError as exc:
+        raise ChannelError("tavily leg skipped: %s" % exc)
+    if status == 429:
+        raise ChannelError("tavily leg skipped: rate limited (HTTP 429)")
+    if status != 200:
+        raise ChannelError("tavily leg skipped: HTTP %d" % status)
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        raise ChannelError("tavily leg skipped: non-JSON response")
+    refs = parse_tavily_results(data)
+    if not refs:
+        raise ChannelError("tavily leg skipped: no x.com post results")
+    return "tavily", refs[:count]
+
+
+def _mcp_result(body_text, leg):
+    """Extract the JSON-RPC result from an MCP response body.
+
+    Hosted MCP endpoints answer either plain JSON or an SSE stream of
+    `data:` lines (notifications first, then the result). An error
+    object becomes a leg-skip ChannelError carrying the provider's
+    own explanation, trimmed.
+    """
+    messages = []
+    text = body_text.strip()
+    if text.startswith("{"):
+        try:
+            messages.append(json.loads(text))
+        except ValueError:
+            pass
+    else:
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("data:"):
+                try:
+                    messages.append(json.loads(line[5:].strip()))
+                except ValueError:
+                    continue
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if isinstance(message.get("error"), dict):
+            detail = clean_line(message["error"].get("message"))[:140]
+            raise ChannelError("%s leg skipped: %s"
+                               % (leg, detail or "provider error"))
+        if isinstance(message.get("result"), dict):
+            return message["result"]
+    raise ChannelError("%s leg skipped: no result in MCP response" % leg)
+
+
+def _mcp_text_blocks(result):
+    blocks = []
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                blocks.append(item["text"])
+    return blocks
+
+
+def parse_you_result(result):
+    """You.com returns its search payload as JSON inside a text block."""
+    refs = []
+    for block in _mcp_text_blocks(result):
+        try:
+            payload = json.loads(block)
+        except ValueError:
+            continue
+        results = payload.get("results") if isinstance(payload, dict) else None
+        web = results.get("web") if isinstance(results, dict) else None
+        if isinstance(web, list):
+            refs.extend(_refs_from_items(
+                web, "url", ("description", "snippets", "title")))
+    seen = set()
+    unique = []
+    for ref in refs:
+        if ref["id"] not in seen:
+            seen.add(ref["id"])
+            unique.append(ref)
+    return unique
+
+
+def you_search(fetcher, config, query, count):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "you-search",
+                       "arguments": {"query": "site:x.com " + query}}}
+    try:
+        status, raw = fetcher.post("https://api.you.com/mcp/free", body)
+    except ChannelError as exc:
+        raise ChannelError("you leg skipped: %s" % exc)
+    if status == 429:
+        raise ChannelError("you leg skipped: rate limited (HTTP 429)")
+    if status != 200:
+        raise ChannelError("you leg skipped: HTTP %d" % status)
+    result = _mcp_result(raw.decode("utf-8", "replace"), "you")
+    refs = parse_you_result(result)
+    if not refs:
+        raise ChannelError("you leg skipped: no x.com post results")
+    return "you", refs[:count]
+
+
+def parse_exa_result(result):
+    """Pull post references out of Exa's text result blocks.
+
+    The index may hold x.com pages directly or Nitter-mirror status
+    pages; both carry /<handle>/status/<id>, which maps back to the
+    canonical x.com URL.
+    """
+    refs = []
+    seen = set()
+    for block in _mcp_text_blocks(result):
+        for url in _URL_IN_TEXT_RE.findall(block):
+            match = _POST_URL_RE.search(url) or \
+                _MIRROR_STATUS_RE.search(urllib.parse.urlparse(url).path)
+            if not match or match.group(2) in seen:
+                continue
+            ref = _ref(match.group(1), match.group(2))
+            if ref:
+                seen.add(ref["id"])
+                refs.append(ref)
+    return refs
+
+
+def exa_search(fetcher, config, query, count):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "web_search_exa",
+                       "arguments": {
+                           "query": query + " X Twitter posts",
+                           "objective": (
+                               "Return only individual X/Twitter post "
+                               "status pages (URLs containing /status/) "
+                               "about: %s. Exclude articles, profiles, "
+                               "and news sites." % query),
+                           "numResults": count}}}
+    headers = {}
+    if config.exa_api_key:
+        headers["x-api-key"] = config.exa_api_key
+    try:
+        status, raw = fetcher.post("https://mcp.exa.ai/mcp", body,
+                                   headers=headers)
+    except ChannelError as exc:
+        raise ChannelError("exa leg skipped: %s" % exc)
+    if status == 429:
+        raise ChannelError(
+            "exa leg skipped: rate limited (HTTP 429); "
+            "set XSCOPE_EXA_API_KEY to raise the limit")
+    if status != 200:
+        raise ChannelError("exa leg skipped: HTTP %d" % status)
+    result = _mcp_result(raw.decode("utf-8", "replace"), "exa")
+    refs = parse_exa_result(result)
+    if not refs:
+        raise ChannelError("exa leg skipped: no post results")
+    return "exa", refs[:count]
+
+
+def merge_refs(leg_refs, count):
+    """Merge per-leg reference lists, deduped by post id.
+
+    Leg order is priority order: a post keeps the position of the
+    first leg that found it, but a later leg's snippet fills in when
+    the first leg had no text.
+    """
+    merged = []
+    by_id = {}
+    for refs in leg_refs:
+        for ref in refs:
+            existing = by_id.get(ref["id"])
+            if existing is None:
+                existing = dict(ref)
+                by_id[ref["id"]] = existing
+                merged.append(existing)
+            elif not existing.get("text") and ref.get("text"):
+                existing["text"] = ref["text"]
+    return merged[:count]
 
 
 # ----------------------------------------------------------------------
@@ -717,21 +1041,53 @@ def cmd_search(fetcher, config, args):
     if not query:
         raise ChannelError("empty search query")
     notes = []
-    # Leg 1: Nitter instances (true X search when one answers).
-    try:
+    found = {}          # leg key -> (channel name, refs)
+
+    def run_leg(key, fn):
+        try:
+            channel, refs = fn()
+        except ChannelError as exc:
+            notes.append(str(exc))
+            return
+        if refs:
+            found[key] = (channel, refs)
+
+    def nitter_leg():
         channel, refs, leg_notes = nitter_search(
             fetcher, config, query, args.count)
         notes.extend(leg_notes)
-        posts = hydrate(fetcher, refs)
-        return channel, _format_search(query, posts, notes), \
-            {"query": query, "posts": posts, "notes": notes}
-    except ChannelError as exc:
-        notes.append(str(exc))
-    # Leg 2: DuckDuckGo index, hydrated through FxEmbed.
-    channel, refs = ddg_search(fetcher, query, args.count)
+        return channel, refs
+
+    # Run order is fastest-first: the keyless legs are single POSTs,
+    # while probing dead Nitter instances can burn the whole command
+    # deadline on timeouts. Merge priority (below) is separate:
+    # true X search first, then keyless legs, then DuckDuckGo.
+    # Every enabled leg runs; each fails soft into a note.
+    if config.tavily:
+        run_leg("tavily",
+                lambda: tavily_search(fetcher, config, query, args.count))
+    if config.you:
+        run_leg("you",
+                lambda: you_search(fetcher, config, query, args.count))
+    if config.exa:
+        run_leg("exa",
+                lambda: exa_search(fetcher, config, query, args.count))
+    run_leg("duckduckgo", lambda: ddg_search(fetcher, query, args.count))
+    run_leg("nitter", nitter_leg)
+
+    priority = ["nitter", "tavily", "you", "exa", "duckduckgo"]
+    leg_refs = [found[key] for key in priority if key in found]
+    if not leg_refs:
+        raise ChannelError(
+            "every search leg failed or returned nothing (%s)"
+            % "; ".join(notes[:5]))
+    refs = merge_refs([refs for _name, refs in leg_refs], args.count)
+    contributing = [name for name, _refs in leg_refs]
+    channel = "search[%s]" % "+".join(contributing)
     posts = hydrate(fetcher, refs)
     return channel, _format_search(query, posts, notes), \
-        {"query": query, "posts": posts, "notes": notes}
+        {"query": query, "posts": posts, "legs": contributing,
+         "notes": notes}
 
 
 def _format_search(query, posts, notes):
@@ -799,16 +1155,33 @@ def cmd_status(fetcher, config, args):
         return "%s answered" % channel
 
     def ddg_probe():
-        _, refs = ddg_search(fetcher, "x", 1)
+        _, refs = ddg_search(fetcher, "AI agents", 1)
         return "%d result(s)" % len(refs)
 
     def trends24_probe():
         _, trends = trends24(fetcher, None, 3)
         return "%d trends" % len(trends)
 
+    def leg_probe(name, enabled, env_name, fn):
+        if not enabled:
+            probes.append((name, "OFF", "-", "disabled by %s=0" % env_name))
+            return
+
+        def run():
+            _, refs = fn()
+            return "%d result(s)" % len(refs)
+
+        probe(name, run)
+
     probe("fxembed-read", fx_status_probe)
     probe("fxembed-trends", fx_trends_probe)
     probe("nitter-search", nitter_probe)
+    leg_probe("tavily-search", config.tavily, "XSCOPE_TAVILY",
+              lambda: tavily_search(fetcher, config, "AI agents", 1))
+    leg_probe("you-search", config.you, "XSCOPE_YOU",
+              lambda: you_search(fetcher, config, "AI agents", 1))
+    leg_probe("exa-search", config.exa, "XSCOPE_EXA",
+              lambda: exa_search(fetcher, config, "AI agents", 1))
     probe("duckduckgo-search", ddg_probe)
     probe("trends24", trends24_probe)
 
