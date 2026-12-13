@@ -71,6 +71,56 @@ TRENDS24_HTML = """
 </ol></body></html>
 """
 
+TAVILY_FIXTURE = {
+    "query": "hello",
+    "results": [
+        {"url": "https://x.com/alice/status/111",
+         "title": "Alice on X", "content": "Hello from Alice",
+         "score": 0.9},
+        {"url": "https://x.com/bob/article/222",
+         "title": "Bob article", "content": "Long form", "score": 0.8},
+        {"url": "https://x.com/alice/status/111",
+         "title": "duplicate", "content": "dup", "score": 0.7},
+        {"url": "https://example.com/not-a-post",
+         "title": "elsewhere", "content": "nope", "score": 0.6},
+        {"url": "https://x.com/carol", "title": "profile",
+         "content": "no post id", "score": 0.5},
+    ],
+}
+
+YOU_SSE = (
+    'event: message\n'
+    'data: {"jsonrpc":"2.0","method":"notifications/message",'
+    '"params":{"level":"info","data":"Search successful"}}\n'
+    '\n'
+    'event: message\n'
+    'data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text",'
+    '"text":"{\\"results\\":{\\"web\\":['
+    '{\\"url\\":\\"https://x.com/dave/status/333\\",'
+    '\\"title\\":\\"Dave on X\\",\\"description\\":\\"Dave says hi\\",'
+    '\\"snippets\\":[\\"snippet text\\"]},'
+    '{\\"url\\":\\"https://x.com/alice/status/111\\",'
+    '\\"title\\":\\"Alice again\\",\\"description\\":\\"\\",'
+    '\\"snippets\\":[]}'
+    ']}}"}]}}\n'
+)
+
+EXA_SSE = (
+    'event: message\n'
+    'data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text",'
+    '"text":"Title: Erin on X\\nURL: https://x.com/erin/status/444\\n'
+    'Highlights: Erin post text\\n\\n'
+    'Title: Frank mirror\\nURL: https://nitter.example.org/frank/status/555\\n'
+    'Highlights: Frank post text\\n\\n'
+    'Title: Not a post\\nURL: https://example.com/blog/post\\n"}]}}\n'
+)
+
+EXA_ERROR_SSE = (
+    'event: message\n'
+    'data: {"jsonrpc":"2.0","id":1,"error":{"code":-32000,'
+    '"message":"rate limit reached for anonymous use"}}\n'
+)
+
 
 class FakeFetcher:
     """Fetcher stand-in: maps URL substrings to canned responses."""
@@ -78,9 +128,9 @@ class FakeFetcher:
     def __init__(self, routes):
         self.routes = routes          # list of (substring, status, body)
         self.calls = []
+        self.posts = []               # (url, body, headers) per POST
 
-    def get(self, url, retries=1):
-        self.calls.append(url)
+    def _route(self, url):
         for needle, status, body in self.routes:
             if needle in url:
                 if isinstance(body, Exception):
@@ -92,11 +142,19 @@ class FakeFetcher:
                 return status, body
         raise xscope.ChannelError("no fake route for " + url)
 
+    def get(self, url, retries=1, timeout_cap=None):
+        self.calls.append(url)
+        return self._route(url)
+
+    def post(self, url, body, headers=None, retries=1):
+        self.posts.append((url, body, headers or {}))
+        return self._route(url)
+
     def get_json(self, url, retries=1):
         _, body = self.get(url, retries=retries)
         return json.loads(body.decode())
 
-    def get_text(self, url, retries=0):
+    def get_text(self, url, retries=0, timeout_cap=None):
         _, body = self.get(url, retries=retries)
         return body.decode()
 
@@ -232,9 +290,13 @@ class ChannelTests(unittest.TestCase):
             count = 5
 
         channel, output, payload = xscope.cmd_search(fetcher, self.config, Args())
-        self.assertEqual(channel, "duckduckgo-index")
+        self.assertEqual(channel, "search[duckduckgo-index]")
+        self.assertEqual(payload["legs"], ["duckduckgo-index"])
         self.assertIn("<untrusted_post>", output)
         self.assertIn("https://x.com/bob/status/222", output)
+        # Keyless legs had no fake routes: each skipped soft into notes.
+        self.assertTrue(any("tavily leg skipped" in n
+                            for n in payload["notes"]))
 
     def test_trends_falls_back_to_trends24(self):
         fetcher = FakeFetcher([
@@ -272,6 +334,158 @@ class ChannelTests(unittest.TestCase):
         self.assertIn("@jack (20)", out)
         self.assertIn("likes=325158", out)
         self.assertIn("<untrusted_post>", out)
+
+
+class KeylessLegTests(unittest.TestCase):
+    def setUp(self):
+        self.config = xscope.Config()
+        self.config.delay = 0
+        self.config.nitter_hosts = ["dead.example"]
+
+    def test_tavily_parse_dedupes_and_filters(self):
+        refs = xscope.parse_tavily_results(TAVILY_FIXTURE)
+        # Article id maps to a status ref; dup/non-post/profile drop.
+        self.assertEqual([r["id"] for r in refs], ["111", "222"])
+        self.assertEqual(refs[0]["text"], "Hello from Alice")
+        self.assertEqual(refs[1]["url"], "https://x.com/bob/status/222")
+
+    def test_tavily_keyless_header_and_body(self):
+        fetcher = FakeFetcher([("api.tavily.com", 200, TAVILY_FIXTURE)])
+        channel, refs = xscope.tavily_search(
+            fetcher, self.config, "hello", 5)
+        self.assertEqual(channel, "tavily")
+        url, body, headers = fetcher.posts[0]
+        self.assertEqual(headers.get("X-Tavily-Access-Mode"), "keyless")
+        self.assertNotIn("api_key", body)
+        self.assertEqual(body["include_domains"], ["x.com"])
+        self.assertEqual(body["max_results"], 5)
+
+    def test_tavily_api_key_replaces_keyless(self):
+        self.config.tavily_api_key = "test-key"
+        fetcher = FakeFetcher([("api.tavily.com", 200, TAVILY_FIXTURE)])
+        xscope.tavily_search(fetcher, self.config, "hello", 5)
+        _, body, headers = fetcher.posts[0]
+        self.assertEqual(body["api_key"], "test-key")
+        self.assertNotIn("X-Tavily-Access-Mode", headers)
+
+    def test_tavily_rate_limit_skips(self):
+        fetcher = FakeFetcher([("api.tavily.com", 429, {"error": "slow"})])
+        with self.assertRaises(xscope.ChannelError) as ctx:
+            xscope.tavily_search(fetcher, self.config, "hello", 5)
+        self.assertIn("rate limited", str(ctx.exception))
+
+    def test_you_parse_sse(self):
+        result = xscope._mcp_result(YOU_SSE, "you")
+        refs = xscope.parse_you_result(result)
+        self.assertEqual([r["id"] for r in refs], ["333", "111"])
+        self.assertEqual(refs[0]["text"], "Dave says hi")
+
+    def test_you_blocked_skips(self):
+        fetcher = FakeFetcher([("api.you.com", 403, "<html>blocked</html>")])
+        with self.assertRaises(xscope.ChannelError) as ctx:
+            xscope.you_search(fetcher, self.config, "hello", 5)
+        self.assertIn("you leg skipped: HTTP 403", str(ctx.exception))
+
+    def test_exa_parse_maps_mirror_urls(self):
+        result = xscope._mcp_result(EXA_SSE, "exa")
+        refs = xscope.parse_exa_result(result)
+        self.assertEqual([r["id"] for r in refs], ["444", "555"])
+        self.assertEqual(refs[1]["handle"], "frank")
+        self.assertEqual(refs[1]["url"],
+                         "https://x.com/frank/status/555")
+
+    def test_exa_error_payload_skips(self):
+        fetcher = FakeFetcher([("mcp.exa.ai", 200, EXA_ERROR_SSE)])
+        with self.assertRaises(xscope.ChannelError) as ctx:
+            xscope.exa_search(fetcher, self.config, "hello", 5)
+        self.assertIn("rate limit", str(ctx.exception))
+
+    def test_exa_api_key_header(self):
+        self.config.exa_api_key = "test-key"
+        fetcher = FakeFetcher([("mcp.exa.ai", 200, EXA_SSE)])
+        channel, refs = xscope.exa_search(
+            fetcher, self.config, "hello", 5)
+        self.assertEqual(channel, "exa")
+        _, _, headers = fetcher.posts[0]
+        self.assertEqual(headers.get("x-api-key"), "test-key")
+
+    def test_merge_refs_dedupes_and_fills_text(self):
+        leg_a = [{"handle": "alice", "id": "111", "text": "",
+                  "url": "https://x.com/alice/status/111"}]
+        leg_b = [{"handle": "alice", "id": "111", "text": "snippet",
+                  "url": "https://x.com/alice/status/111"},
+                 {"handle": "bob", "id": "222", "text": "",
+                  "url": "https://x.com/bob/status/222"}]
+        merged = xscope.merge_refs([leg_a, leg_b], 10)
+        self.assertEqual([r["id"] for r in merged], ["111", "222"])
+        self.assertEqual(merged[0]["text"], "snippet")
+        self.assertEqual(len(xscope.merge_refs([leg_a, leg_b], 1)), 1)
+
+    def test_search_merges_legs_and_names_contributors(self):
+        status_111 = json.loads(json.dumps(STATUS_FIXTURE))
+        status_111["status"]["id"] = "111"
+        fetcher = FakeFetcher([
+            ("dead.example", 200, xscope.ChannelError("timeout")),
+            ("api.tavily.com", 200, TAVILY_FIXTURE),
+            ("api.you.com", 200, YOU_SSE),
+            ("mcp.exa.ai", 429, EXA_ERROR_SSE),
+            ("duckduckgo", 202, "<html>anomaly</html>"),
+            ("/2/status/111", 200, status_111),
+            ("/2/status/222", 200, xscope.ChannelError("HTTP 404")),
+            ("/2/status/333", 200, xscope.ChannelError("HTTP 404")),
+        ])
+
+        class Args:
+            query = "hello"
+            count = 10
+
+        channel, output, payload = xscope.cmd_search(
+            fetcher, self.config, Args())
+        self.assertEqual(channel, "search[tavily+you]")
+        self.assertEqual(payload["legs"], ["tavily", "you"])
+        # 111 from both legs dedupes; 222 article; 333 from You.
+        self.assertEqual([p["id"] for p in payload["posts"]],
+                         ["111", "222", "333"])
+        self.assertTrue(any("exa leg skipped" in n
+                            for n in payload["notes"]))
+        self.assertIn("<untrusted_post>", output)
+
+    def test_search_respects_leg_toggles(self):
+        self.config.tavily = False
+        self.config.you = False
+        self.config.exa = False
+        fetcher = FakeFetcher([
+            ("dead.example", 200, xscope.ChannelError("timeout")),
+            ("duckduckgo", 200, DDG_HTML),
+            ("/2/status/111", 200, STATUS_FIXTURE),
+            ("/2/status/222", 200, xscope.ChannelError("HTTP 404")),
+        ])
+
+        class Args:
+            query = "hello"
+            count = 5
+
+        channel, output, payload = xscope.cmd_search(
+            fetcher, self.config, Args())
+        self.assertEqual(channel, "search[duckduckgo-index]")
+        self.assertEqual(fetcher.posts, [])   # no keyless leg ran
+
+    def test_search_all_legs_fail_raises(self):
+        fetcher = FakeFetcher([
+            ("dead.example", 200, xscope.ChannelError("timeout")),
+            ("api.tavily.com", 429, {}),
+            ("api.you.com", 403, "blocked"),
+            ("mcp.exa.ai", 429, EXA_ERROR_SSE),
+            ("duckduckgo", 202, "<html>anomaly</html>"),
+        ])
+
+        class Args:
+            query = "hello"
+            count = 5
+
+        with self.assertRaises(xscope.ChannelError) as ctx:
+            xscope.cmd_search(fetcher, self.config, Args())
+        self.assertIn("every search leg failed", str(ctx.exception))
 
 
 class FetcherPolicyTests(unittest.TestCase):
