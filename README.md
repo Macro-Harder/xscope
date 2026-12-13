@@ -56,7 +56,24 @@ output explain what was skipped and why.
   xscope probes the built-in list in order and skips dead or
   bot-walled hosts. Replace the list with `XSCOPE_NITTER_HOSTS`
   (comma-separated).
-- **DuckDuckGo HTML search** is the search fallback: a
+- **Keyless search legs** run alongside Nitter on every search and
+  their results merge, deduplicated by post id:
+  - **Tavily** (`api.tavily.com`) in keyless mode, restricted to
+    x.com. Set `XSCOPE_TAVILY_API_KEY` to use your own key instead,
+    or `XSCOPE_TAVILY=0` to disable the leg.
+  - **You.com** free MCP search endpoint with a `site:x.com`
+    filter. Disable with `XSCOPE_YOU=0`.
+  - **Exa** hosted MCP search, anonymous by default; mirror-host
+    status URLs in its index are mapped back to canonical x.com
+    links. Set `XSCOPE_EXA_API_KEY` to raise the rate limit, or
+    `XSCOPE_EXA=0` to disable the leg.
+
+  These are free endpoints the providers expose without
+  registration. They add real recall, but they are not a promise:
+  they rate-limit by IP and can be withdrawn by the provider at any
+  time. When that happens the leg simply skips with a note and the
+  remaining legs carry the search.
+- **DuckDuckGo HTML search** is the final search leg: a
   `site:x.com <query>` index lookup whose result links are then
   hydrated into full posts through FxEmbed. If DuckDuckGo serves a
   bot challenge, the leg is skipped with a clear note instead of
@@ -78,6 +95,11 @@ Environment variables only, all optional:
 | `XSCOPE_DEADLINE` | Overall command deadline, seconds | `90` |
 | `XSCOPE_DELAY` | Pause between sequential requests, seconds | `0.4` |
 | `XSCOPE_NITTER_HOSTS` | Comma-separated Nitter hosts | built-in list |
+| `XSCOPE_TAVILY` | Set to `0` to disable the Tavily leg | on |
+| `XSCOPE_TAVILY_API_KEY` | Optional Tavily key (else keyless mode) | unset |
+| `XSCOPE_YOU` | Set to `0` to disable the You.com leg | on |
+| `XSCOPE_EXA` | Set to `0` to disable the Exa leg | on |
+| `XSCOPE_EXA_API_KEY` | Optional Exa key (else anonymous) | unset |
 
 ## Safety notes
 
@@ -113,9 +135,11 @@ as hostile until sanitized:
   return empty or error responses, and search indexes lag real time.
   `status` tells you what is alive; the fallback chains absorb the
   rest, but no free channel comes with an uptime promise.
-- Search quality depends on which leg answers: Nitter is true X
-  search, the DuckDuckGo leg is a web index and can miss fresh
-  posts.
+- Search quality depends on which legs answer: Nitter is true X
+  search; the keyless legs and DuckDuckGo are web indexes and can
+  miss fresh posts. The keyless endpoints in particular may
+  rate-limit your IP or disappear without notice — each one fails
+  soft, but a search on a bad day may rest on fewer legs.
 - Protected accounts and deleted posts are simply unavailable, as
   they should be without a login.
 
